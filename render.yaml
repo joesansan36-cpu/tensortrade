@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: tensortrade-status
+    runtime: docker
+    plan: free
+    branch: render-status-safe
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: LIVE_TRADING
+        value: false
+      - key: DEMO_MODE
+        value: false
+      - key: PYTHONUNBUFFERED
+        value: true
