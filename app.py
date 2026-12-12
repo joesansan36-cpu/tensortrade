@@ -402,10 +402,12 @@ def btc15m_ai_signal(
     closes: list[float],
     highs: list[float],
     lows: list[float],
+    model: dict | None = None,
 ) -> dict:
     technical = paper_signal(closes, highs, lows)
     features = ai_features(closes, highs, lows)
-    model = train_direction_model(closes, highs, lows)
+    if model is None:
+        model = train_direction_model(closes, highs, lows)
     probability_up = model_probability(features, model) if features is not None else 0.5
 
     model_action = "BUY" if probability_up >= 0.55 else "SELL" if probability_up <= 0.45 else "HOLD"
@@ -444,6 +446,119 @@ def btc15m_ai_signal(
             "hedging_enabled": False,
         },
         "order_submission": False,
+    }
+
+
+def btc15m_ai_backtest(
+    opens: list[float],
+    closes: list[float],
+    highs: list[float],
+    lows: list[float],
+    timestamps: list[int],
+    initial_equity: float = 1000.0,
+    commission_rate: float = 0.0004,
+) -> dict:
+    if not (
+        len(opens) == len(closes) == len(highs) == len(lows) == len(timestamps)
+    ):
+        raise ValueError("BTCUSDT backtest candle arrays must have matching lengths")
+
+    equity = initial_equity
+    peak_equity = initial_equity
+    max_drawdown_pct = 0.0
+    position = 0
+    entry_price = 0.0
+    trades = []
+    model = None
+    model_refit_interval = 4
+    training_window = 300
+
+    for index in range(training_window, len(closes) - 1):
+        if model is None or (index - training_window) % model_refit_interval == 0:
+            model = train_direction_model(
+                closes[max(0, index - training_window):index + 1],
+                highs[max(0, index - training_window):index + 1],
+                lows[max(0, index - training_window):index + 1],
+                epochs=50,
+            )
+
+        signal = btc15m_ai_signal(
+            closes[max(0, index - training_window):index + 1],
+            highs[max(0, index - training_window):index + 1],
+            lows[max(0, index - training_window):index + 1],
+            model=model,
+        )["action"]
+        price = opens[index + 1]
+        target_position = 1 if signal == "BUY" else -1 if signal == "SELL" else position
+
+        if target_position != position and target_position != 0:
+            if position != 0:
+                gross_return = (price - entry_price) * position / entry_price
+                equity *= 1 + gross_return
+                equity *= 1 - commission_rate
+                trades[-1].update({
+                    "close_time": timestamps[index + 1],
+                    "exit_price": round(price, 2),
+                    "net_return_pct": round(
+                        100 * ((1 + gross_return) * (1 - commission_rate) ** 2 - 1),
+                        3,
+                    ),
+                })
+            position = target_position
+            entry_price = price
+            equity *= 1 - commission_rate
+            trades.append({
+                "open_time": timestamps[index + 1],
+                "position": "LONG" if position == 1 else "SHORT",
+                "price": round(price, 2),
+            })
+
+        mark_price = closes[index + 1]
+        marked_equity = equity
+        if position != 0:
+            marked_equity *= 1 + (mark_price - entry_price) * position / entry_price
+        peak_equity = max(peak_equity, marked_equity)
+        if peak_equity > 0:
+            max_drawdown_pct = max(
+                max_drawdown_pct,
+                100 * (peak_equity - marked_equity) / peak_equity,
+            )
+
+    final_price = closes[-1]
+    if position != 0:
+        gross_return = (final_price - entry_price) * position / entry_price
+        equity *= 1 + gross_return
+        equity *= 1 - commission_rate
+        trades[-1].update({
+            "close_time": timestamps[-1],
+            "exit_price": round(final_price, 2),
+            "net_return_pct": round(
+                100 * ((1 + gross_return) * (1 - commission_rate) ** 2 - 1),
+                3,
+            ),
+        })
+
+    winning_trades = sum(
+        1 for trade in trades
+        if trade.get("net_return_pct", 0) > 0
+    )
+    buy_hold_return_pct = 100 * (final_price / closes[training_window] - 1)
+    return {
+        "initial_equity_usdt": round(initial_equity, 2),
+        "final_equity_usdt": round(equity, 2),
+        "net_return_pct": round(100 * (equity / initial_equity - 1), 2),
+        "buy_hold_return_pct": round(buy_hold_return_pct, 2),
+        "max_drawdown_pct": round(max_drawdown_pct, 2),
+        "trade_count": len(trades),
+        "win_rate_pct": round(100 * winning_trades / len(trades), 2) if trades else 0.0,
+        "position_at_end": "FLAT",
+        "commission_rate_per_side": commission_rate,
+        "position_sizing": "100% of simulated equity, unleveraged",
+        "training_window_candles": training_window,
+        "model_refit_interval_candles": model_refit_interval,
+        "entry_timing": "next_15m_candle_open",
+        "order_submission": False,
+        "trades": trades[-20:],
     }
 
 
@@ -657,6 +772,34 @@ def testnet_paper_ai_signal():
         "price": closes[-1],
         "h1_confirmation": h1_closes[-1] > sma(h1_closes, 188)[-1],
         **signal,
+    }
+
+
+@app.get("/testnet/paper/ai/backtest")
+def testnet_paper_ai_backtest():
+    klines_15m = public_testnet_get("/fapi/v1/klines", {
+        "symbol": "BTCUSDT",
+        "interval": "15m",
+        "limit": 1500,
+    })
+    try:
+        klines_15m = klines_15m[:-1]
+        opens = [float(candle[1]) for candle in klines_15m]
+        highs = [float(candle[2]) for candle in klines_15m]
+        lows = [float(candle[3]) for candle in klines_15m]
+        closes = [float(candle[4]) for candle in klines_15m]
+        timestamps = [int(candle[0]) for candle in klines_15m]
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Invalid BTCUSDT backtest data") from exc
+
+    if len(closes) < 302:
+        raise HTTPException(status_code=503, detail="Not enough historical BTCUSDT candles")
+
+    return {
+        "environment": "paper_backtest",
+        "symbol": "BTCUSDT",
+        "interval": "15m",
+        **btc15m_ai_backtest(opens, closes, highs, lows, timestamps),
     }
 
 

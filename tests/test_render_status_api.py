@@ -91,3 +91,38 @@ def test_btc_ai_signal_never_submits_orders(monkeypatch):
     assert response.json()["interval"] == "15m"
     assert response.json()["order_submission"] is False
     assert response.json()["model"]["type"] == "logistic_regression"
+
+
+def test_btc_ai_backtest_never_submits_orders(monkeypatch):
+    def fake_klines(path, params=None):
+        return [
+            [
+                i * 900000,
+                str(10000 + i),
+                str(10002 + i),
+                str(9998 + i),
+                str(10000 + i),
+            ]
+            for i in range(400)
+        ]
+
+    monkeypatch.setattr("app.public_testnet_get", fake_klines)
+    monkeypatch.setattr("app.train_direction_model", lambda *args, **kwargs: {
+        "weights": [0.0] * 5,
+        "means": [0.0] * 5,
+        "stds": [1.0] * 5,
+        "training_samples": 278,
+    })
+
+    from fastapi.testclient import TestClient
+    from app import app
+
+    response = TestClient(app).get("/testnet/paper/ai/backtest")
+
+    assert response.status_code == 200
+    assert response.json()["environment"] == "paper_backtest"
+    assert response.json()["symbol"] == "BTCUSDT"
+    assert response.json()["interval"] == "15m"
+    assert response.json()["order_submission"] is False
+    assert response.json()["entry_timing"] == "next_15m_candle_open"
+    assert response.json()["position_at_end"] == "FLAT"
