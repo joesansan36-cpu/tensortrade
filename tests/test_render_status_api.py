@@ -50,12 +50,12 @@ def test_paper_backtest_never_submits_orders(monkeypatch):
     def fake_klines(path, params=None):
         if params["interval"] == "15m":
             return [
-                [i * 900000, 0, 0, 0, str(1000 + i)]
-                for i in range(300)
+                [i * 900000, str(1000 + i), str(1002 + i), str(998 + i), str(1000 + i), "0", i * 900000 + 899999]
+                for i in range(400)
             ]
         return [
-            [i * 3600000, 0, 0, 0, str(1000 + i)]
-            for i in range(250)
+            [(i - 600) * 3600000, str(1000 + i), str(1002 + i), str(998 + i), str(1000 + i), "0", (i - 599) * 3600000 - 1]
+            for i in range(600)
         ]
 
     monkeypatch.setattr("app.public_testnet_get", fake_klines)
@@ -69,3 +69,6 @@ def test_paper_backtest_never_submits_orders(monkeypatch):
     assert response.json()["environment"] == "paper_backtest"
     assert response.json()["symbol"] == "ETHUSDT"
     assert response.json()["order_submission"] is False
+    assert response.json()["entry_timing"] == "next_15m_candle_open"
+    assert response.json()["position_sizing"] == "100% of simulated equity, unleveraged"
+    assert response.json()["stop_loss_and_daily_loss_limit_applied"] is False
