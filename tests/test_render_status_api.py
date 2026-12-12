@@ -44,3 +44,28 @@ def test_paper_signal_never_submits_orders(monkeypatch):
     assert response.json()["order_submission"] is False
     assert "adx_28" in response.json()
     assert response.json()["risk_limits"]["grid_enabled"] is False
+
+
+def test_paper_backtest_never_submits_orders(monkeypatch):
+    def fake_klines(path, params=None):
+        if params["interval"] == "15m":
+            return [
+                [i * 900000, 0, 0, 0, str(1000 + i)]
+                for i in range(300)
+            ]
+        return [
+            [i * 3600000, 0, 0, 0, str(1000 + i)]
+            for i in range(250)
+        ]
+
+    monkeypatch.setattr("app.public_testnet_get", fake_klines)
+
+    from fastapi.testclient import TestClient
+    from app import app
+
+    response = TestClient(app).get("/testnet/paper/backtest")
+
+    assert response.status_code == 200
+    assert response.json()["environment"] == "paper_backtest"
+    assert response.json()["symbol"] == "ETHUSDT"
+    assert response.json()["order_submission"] is False

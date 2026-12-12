@@ -180,6 +180,90 @@ def paper_signal(
     }
 
 
+def paper_backtest(
+    closes_15m: list[float],
+    highs_15m: list[float],
+    lows_15m: list[float],
+    timestamps_15m: list[int],
+    closes_1h: list[float],
+    timestamps_1h: list[int],
+    initial_equity: float = 1000.0,
+    commission_rate: float = 0.0004,
+) -> dict:
+    equity = initial_equity
+    peak_equity = initial_equity
+    max_drawdown_pct = 0.0
+    position = 0
+    entry_price = 0.0
+    trades = []
+    buy_hold_equity = None
+
+    h1_by_time = dict(zip(timestamps_1h, closes_1h))
+    h1_times = sorted(h1_by_time)
+
+    for index in range(210, len(closes_15m)):
+        timestamp = timestamps_15m[index]
+        h1_snapshot = [
+            h1_by_time[h1_time]
+            for h1_time in h1_times
+            if h1_time <= timestamp
+        ][-250:]
+
+        signal = paper_signal(
+            closes_15m[max(0, index - 99):index + 1],
+            highs_15m[max(0, index - 99):index + 1],
+            lows_15m[max(0, index - 99):index + 1],
+            h1_snapshot,
+        )["action"]
+        price = closes_15m[index]
+
+        if buy_hold_equity is None:
+            buy_hold_equity = initial_equity * price / closes_15m[index]
+
+        if signal in {"BUY", "SELL"}:
+            target_position = 1 if signal == "BUY" else -1
+            if position != target_position:
+                if position != 0:
+                    gross_return = (price - entry_price) * position
+                    equity *= 1 + gross_return / entry_price
+                entry_price = price
+                position = target_position
+                trades.append({
+                    "open_time": timestamp,
+                    "position": "LONG" if position == 1 else "SHORT",
+                    "price": round(price, 4),
+                })
+                equity *= 1 - commission_rate
+
+        marked_equity = equity
+        if position != 0:
+            marked_return = (price - entry_price) * position / entry_price
+            marked_equity = equity * (1 + marked_return)
+        peak_equity = max(peak_equity, marked_equity)
+        drawdown_pct = 100 * (peak_equity - marked_equity) / peak_equity
+        max_drawdown_pct = max(max_drawdown_pct, drawdown_pct)
+
+    final_price = closes_15m[-1]
+    if position != 0:
+        gross_return = (final_price - entry_price) * position
+        equity *= 1 + gross_return / entry_price
+        equity *= 1 - commission_rate
+
+    buy_hold_equity = initial_equity * final_price / closes_15m[210]
+    return {
+        "initial_equity_usdt": round(initial_equity, 2),
+        "final_equity_usdt": round(equity, 2),
+        "net_return_pct": round(100 * (equity / initial_equity - 1), 2),
+        "buy_hold_return_pct": round(100 * (buy_hold_equity / initial_equity - 1), 2),
+        "max_drawdown_pct": round(max_drawdown_pct, 2),
+        "trade_count": len(trades),
+        "position_at_end": "LONG" if position == 1 else "SHORT" if position == -1 else "FLAT",
+        "commission_rate_per_side": commission_rate,
+        "trades": trades[-20:],
+        "order_submission": False,
+    }
+
+
 def testnet_configured() -> bool:
     return (
         os.getenv("TRADING_MODE", "").strip().lower() == "testnet"
@@ -311,6 +395,47 @@ def testnet_paper_signal():
         "price": closes[-1],
         "order_submission": False,
         **signal,
+    }
+
+
+@app.get("/testnet/paper/backtest")
+def testnet_paper_backtest():
+    klines_15m = public_testnet_get("/fapi/v1/klines", {
+        "symbol": "ETHUSDT",
+        "interval": "15m",
+        "limit": 1500,
+    })
+    klines_1h = public_testnet_get("/fapi/v1/klines", {
+        "symbol": "ETHUSDT",
+        "interval": "1h",
+        "limit": 250,
+    })
+    try:
+        timestamps_15m = [int(candle[0]) for candle in klines_15m]
+        closes_15m = [float(candle[4]) for candle in klines_15m]
+        highs_15m = [float(candle[2]) for candle in klines_15m]
+        lows_15m = [float(candle[3]) for candle in klines_15m]
+        timestamps_1h = [int(candle[0]) for candle in klines_1h]
+        closes_1h = [float(candle[4]) for candle in klines_1h]
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Invalid ETHUSDT backtest data") from exc
+
+    if len(closes_15m) < 210 or len(closes_1h) < 210:
+        raise HTTPException(status_code=503, detail="Not enough historical ETHUSDT candles")
+
+    return {
+        "environment": "paper_backtest",
+        "symbol": "ETHUSDT",
+        "interval": "15m",
+        "h1_confirmation": True,
+        **paper_backtest(
+            closes_15m,
+            highs_15m,
+            lows_15m,
+            timestamps_15m,
+            closes_1h,
+            timestamps_1h,
+        ),
     }
 
 
