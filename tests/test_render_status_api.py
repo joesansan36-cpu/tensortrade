@@ -72,3 +72,22 @@ def test_paper_backtest_never_submits_orders(monkeypatch):
     assert response.json()["entry_timing"] == "next_15m_candle_open"
     assert response.json()["position_sizing"] == "100% of simulated equity, unleveraged"
     assert response.json()["stop_loss_and_daily_loss_limit_applied"] is False
+
+
+def test_btc_ai_signal_never_submits_orders(monkeypatch):
+    monkeypatch.setattr("app.public_testnet_get", lambda path, params=None: [
+        [i * 900000, str(10000 + i), str(10002 + i), str(9998 + i), str(10000 + i)]
+        for i in range(300)
+    ])
+
+    from fastapi.testclient import TestClient
+    from app import app
+
+    response = TestClient(app).get("/testnet/paper/ai/signal")
+
+    assert response.status_code == 200
+    assert response.json()["environment"] == "paper"
+    assert response.json()["symbol"] == "BTCUSDT"
+    assert response.json()["interval"] == "15m"
+    assert response.json()["order_submission"] is False
+    assert response.json()["model"]["type"] == "logistic_regression"

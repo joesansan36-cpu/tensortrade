@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import hashlib
 import hmac
+import math
 import os
 import sys
 import time
@@ -287,6 +288,165 @@ def paper_backtest(
     }
 
 
+def sigmoid(value: float) -> float:
+    if value >= 0:
+        exponent = math.exp(-value)
+        return 1 / (1 + exponent)
+    exponent = math.exp(value)
+    return exponent / (1 + exponent)
+
+
+def ai_features(
+    closes: list[float],
+    highs: list[float] | None = None,
+    lows: list[float] | None = None,
+) -> list[float] | None:
+    if len(closes) < 22:
+        return None
+
+    ema_fast = ema(closes, 9)
+    ema_slow = ema(closes, 21)
+    current_rsi = rsi(closes)
+    adx_value = None
+    if highs is not None and lows is not None:
+        adx_value = adx(highs, lows, closes)
+
+    return [
+        100 * (closes[-1] / closes[-2] - 1),
+        100 * (closes[-1] / closes[-5] - 1),
+        100 * (ema_fast[-1] / ema_slow[-1] - 1),
+        (current_rsi - 50) if current_rsi is not None else 0,
+        (adx_value - 22) if adx_value is not None else 0,
+    ]
+
+
+def train_direction_model(
+    closes: list[float],
+    highs: list[float],
+    lows: list[float],
+    epochs: int = 200,
+) -> dict:
+    samples = []
+    labels = []
+    for index in range(21, len(closes) - 1):
+        features = ai_features(
+            closes[max(0, index - 100):index + 1],
+            highs[max(0, index - 100):index + 1],
+            lows[max(0, index - 100):index + 1],
+        )
+        if features is not None:
+            samples.append(features)
+            labels.append(1 if closes[index + 1] > closes[index] else 0)
+
+    if len(samples) < 30:
+        return {
+            "weights": [0.0] * 5,
+            "means": [0.0] * 5,
+            "stds": [1.0] * 5,
+            "training_samples": len(samples),
+        }
+
+    means = [sum(row[column] for row in samples) / len(samples) for column in range(5)]
+    stds = [
+        max(
+            math.sqrt(sum((row[column] - means[column]) ** 2 for row in samples) / len(samples)),
+            1e-6,
+        )
+        for column in range(5)
+    ]
+    normalized = [
+        [(value - means[column]) / stds[column] for column, value in enumerate(row)]
+        for row in samples
+    ]
+
+    weights = [0.0] * 5
+    bias = 0.0
+    learning_rate = 0.05
+    for _ in range(epochs):
+        weight_gradient = [0.0] * 5
+        bias_gradient = 0.0
+        for row, label in zip(normalized, labels):
+            probability = sigmoid(bias + sum(weight * value for weight, value in zip(weights, row)))
+            error = probability - label
+            bias_gradient += error
+            for column, value in enumerate(row):
+                weight_gradient[column] += error * value
+        sample_count = len(normalized)
+        bias -= learning_rate * bias_gradient / sample_count
+        weights = [
+            weight - learning_rate * gradient / sample_count
+            for weight, gradient in zip(weights, weight_gradient)
+        ]
+
+    return {
+        "weights": weights,
+        "bias": bias,
+        "means": means,
+        "stds": stds,
+        "training_samples": len(samples),
+    }
+
+
+def model_probability(features: list[float], model: dict) -> float:
+    normalized = [
+        (value - model["means"][column]) / model["stds"][column]
+        for column, value in enumerate(features)
+    ]
+    return sigmoid(
+        model.get("bias", 0.0)
+        + sum(weight * value for weight, value in zip(model["weights"], normalized))
+    )
+
+
+def btc15m_ai_signal(
+    closes: list[float],
+    highs: list[float],
+    lows: list[float],
+) -> dict:
+    technical = paper_signal(closes, highs, lows)
+    features = ai_features(closes, highs, lows)
+    model = train_direction_model(closes, highs, lows)
+    probability_up = model_probability(features, model) if features is not None else 0.5
+
+    model_action = "BUY" if probability_up >= 0.55 else "SELL" if probability_up <= 0.45 else "HOLD"
+    technical_action = technical["action"]
+    if technical_action == model_action:
+        action = technical_action
+    elif technical_action == "HOLD" or model_action == "HOLD":
+        action = "HOLD"
+    else:
+        action = "HOLD"
+
+    return {
+        "action": action,
+        "model_probability_up": round(probability_up, 4),
+        "model_action": model_action,
+        "technical_action": technical_action,
+        "technical": {
+            "ema_fast": technical["ema_fast"],
+            "ema_slow": technical["ema_slow"],
+            "rsi_14": technical["rsi_14"],
+            "adx_28": technical["adx_28"],
+            "atr_14": technical["atr_14"],
+            "filters": technical["filters"],
+        },
+        "model": {
+            "type": "logistic_regression",
+            "training_samples": model["training_samples"],
+            "target": "next_15m_close",
+        },
+        "risk_limits": {
+            "max_risk_per_trade_pct": 1.0,
+            "max_daily_loss_pct": 4.0,
+            "max_total_drawdown_pct": 20.0,
+            "grid_enabled": False,
+            "martingale_enabled": False,
+            "hedging_enabled": False,
+        },
+        "order_submission": False,
+    }
+
+
 def testnet_configured() -> bool:
     return (
         os.getenv("TRADING_MODE", "").strip().lower() == "testnet"
@@ -464,6 +624,39 @@ def testnet_paper_backtest():
             closes_1h,
             timestamps_1h,
         ),
+    }
+
+
+@app.get("/testnet/paper/ai/signal")
+def testnet_paper_ai_signal():
+    klines_15m = public_testnet_get("/fapi/v1/klines", {
+        "symbol": "BTCUSDT",
+        "interval": "15m",
+        "limit": 300,
+    })
+    klines_1h = public_testnet_get("/fapi/v1/klines", {
+        "symbol": "BTCUSDT",
+        "interval": "1h",
+        "limit": 250,
+    })
+    try:
+        closes = [float(candle[4]) for candle in klines_15m]
+        highs = [float(candle[2]) for candle in klines_15m]
+        lows = [float(candle[3]) for candle in klines_15m]
+        h1_closes = [float(candle[4]) for candle in klines_1h]
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Invalid BTCUSDT kline data") from exc
+    if len(closes) < 210 or len(h1_closes) < 210:
+        raise HTTPException(status_code=503, detail="Not enough historical BTCUSDT candles")
+
+    signal = btc15m_ai_signal(closes, highs, lows)
+    return {
+        "environment": "paper",
+        "symbol": "BTCUSDT",
+        "interval": "15m",
+        "price": closes[-1],
+        "h1_confirmation": h1_closes[-1] > sma(h1_closes, 188)[-1],
+        **signal,
     }
 
 
