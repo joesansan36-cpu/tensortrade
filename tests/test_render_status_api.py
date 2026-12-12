@@ -42,3 +42,5 @@ def test_paper_signal_never_submits_orders(monkeypatch):
     assert response.json()["symbol"] == "ETHUSDT"
     assert response.json()["interval"] == "15m"
     assert response.json()["order_submission"] is False
+    assert "adx_28" in response.json()
+    assert response.json()["risk_limits"]["grid_enabled"] is False

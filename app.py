@@ -50,7 +50,68 @@ def rsi(values: list[float], period: int = 14) -> float | None:
     return 100 - (100 / (1 + (average_gain / average_loss)))
 
 
-def paper_signal(values: list[float]) -> dict:
+def sma(values: list[float], period: int) -> list[float]:
+    if len(values) < period:
+        return []
+    return [
+        sum(values[index - period:index]) / period
+        for index in range(period, len(values) + 1)
+    ]
+
+
+def atr(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float | None:
+    if len(closes) < period + 1:
+        return None
+    true_ranges = []
+    for index in range(1, len(closes)):
+        true_ranges.append(max(
+            highs[index] - lows[index],
+            abs(highs[index] - closes[index - 1]),
+            abs(lows[index] - closes[index - 1]),
+        ))
+    return sum(true_ranges[-period:]) / period
+
+
+def adx(highs: list[float], lows: list[float], closes: list[float], period: int = 28) -> float | None:
+    if len(closes) < period + 1:
+        return None
+
+    positive_moves = []
+    negative_moves = []
+    true_ranges = []
+    for index in range(1, len(closes)):
+        up_move = highs[index] - highs[index - 1]
+        down_move = lows[index - 1] - lows[index]
+        positive_moves.append(up_move if up_move > down_move and up_move > 0 else 0)
+        negative_moves.append(down_move if down_move > up_move and down_move > 0 else 0)
+        true_ranges.append(max(
+            highs[index] - lows[index],
+            abs(highs[index] - closes[index - 1]),
+            abs(lows[index] - closes[index - 1]),
+        ))
+
+    if not true_ranges:
+        return None
+
+    positive_smooth = sum(positive_moves[-period:])
+    negative_smooth = sum(negative_moves[-period:])
+    range_smooth = sum(true_ranges[-period:])
+    if range_smooth == 0:
+        return 0.0
+
+    positive_index = 100 * positive_smooth / range_smooth
+    negative_index = 100 * negative_smooth / range_smooth
+    directional_index = abs(positive_index - negative_index)
+    directional_sum = positive_index + negative_index
+    return directional_index * 100 / directional_sum if directional_sum else 0.0
+
+
+def paper_signal(
+    values: list[float],
+    highs: list[float] | None = None,
+    lows: list[float] | None = None,
+    h1_values: list[float] | None = None,
+) -> dict:
     if len(values) < 21:
         raise HTTPException(status_code=503, detail="Not enough ETHUSDT candles for paper analysis")
 
@@ -60,7 +121,33 @@ def paper_signal(values: list[float]) -> dict:
     fast = ema_fast[-1]
     slow = ema_slow[-1]
 
-    if current_rsi is None:
+    current_adx = None
+    current_atr = None
+    if highs is not None and lows is not None:
+        current_adx = adx(highs, lows, values)
+        current_atr = atr(highs, lows, values)
+
+    h1_confirmed = None
+    h1_sma = None
+    h1_slope_pct = None
+    if h1_values is not None and len(h1_values) >= 210:
+        h1_sma_values = sma(h1_values, 188)
+        h1_sma = h1_sma_values[-1]
+        h1_slope = h1_sma_values[-1] - h1_sma_values[-23]
+        h1_slope_pct = 100 * h1_slope / h1_sma_values[-23]
+        h1_confirmed = h1_values[-1] > h1_sma
+
+    trend_confirmed = True
+    if h1_confirmed is not None:
+        trend_confirmed = (
+            h1_confirmed and h1_slope_pct is not None and h1_slope_pct > 0.25
+        ) or (
+            not h1_confirmed and h1_slope_pct is not None and h1_slope_pct < -0.25
+        )
+
+    adx_confirmed = current_adx is None or 12 <= current_adx <= 32
+
+    if current_rsi is None or not adx_confirmed or not trend_confirmed:
         action = "HOLD"
     elif fast > slow and current_rsi > 50 and current_rsi < 70:
         action = "BUY"
@@ -74,6 +161,22 @@ def paper_signal(values: list[float]) -> dict:
         "ema_fast": round(fast, 4),
         "ema_slow": round(slow, 4),
         "rsi_14": round(current_rsi, 2) if current_rsi is not None else None,
+        "adx_28": round(current_adx, 2) if current_adx is not None else None,
+        "atr_14": round(current_atr, 4) if current_atr is not None else None,
+        "h1_sma_188": round(h1_sma, 4) if h1_sma is not None else None,
+        "h1_slope_pct": round(h1_slope_pct, 4) if h1_slope_pct is not None else None,
+        "filters": {
+            "adx_12_to_32": adx_confirmed,
+            "h1_ma_slope_confirmed": trend_confirmed,
+        },
+        "risk_limits": {
+            "max_risk_per_trade_pct": 1.0,
+            "max_daily_loss_pct": 4.0,
+            "max_total_drawdown_pct": 20.0,
+            "grid_enabled": False,
+            "martingale_enabled": False,
+            "hedging_enabled": False,
+        },
     }
 
 
@@ -180,19 +283,27 @@ def testnet_ping():
 
 @app.get("/testnet/paper/signal")
 def testnet_paper_signal():
-    klines = public_testnet_get("/fapi/v1/klines", {
+    klines_15m = public_testnet_get("/fapi/v1/klines", {
         "symbol": "ETHUSDT",
         "interval": "15m",
-        "limit": 100,
+        "limit": 300,
+    })
+    klines_1h = public_testnet_get("/fapi/v1/klines", {
+        "symbol": "ETHUSDT",
+        "interval": "1h",
+        "limit": 250,
     })
     try:
-        closes = [float(candle[4]) for candle in klines]
+        closes = [float(candle[4]) for candle in klines_15m]
+        highs = [float(candle[2]) for candle in klines_15m]
+        lows = [float(candle[3]) for candle in klines_15m]
+        h1_closes = [float(candle[4]) for candle in klines_1h]
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=502, detail="Invalid ETHUSDT kline data") from exc
-    if not closes:
+    if not closes or not h1_closes:
         raise HTTPException(status_code=502, detail="Binance returned no ETHUSDT candles")
 
-    signal = paper_signal(closes)
+    signal = paper_signal(closes, highs, lows, h1_closes)
     return {
         "environment": "paper",
         "symbol": "ETHUSDT",
