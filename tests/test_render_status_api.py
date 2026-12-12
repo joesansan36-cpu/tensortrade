@@ -177,3 +177,96 @@ def test_btc_backtest_applies_estimated_trading_costs(monkeypatch):
     assert result["final_equity_usdt"] < result["initial_equity_usdt"]
     assert result["estimated_funding_cost_usdt"] > 0
     assert result["trades"][0]["net_return_pct"] < 0
+
+
+def test_btc_backtest_closes_long_on_one_percent_stop(monkeypatch):
+    monkeypatch.setattr("app.train_direction_model", lambda *args, **kwargs: {})
+    monkeypatch.setattr("app.btc15m_ai_signal", lambda *args, **kwargs: {"action": "BUY"})
+
+    from app import btc15m_ai_backtest
+
+    candles = 340
+    prices = [10000.0] * candles
+    highs = [10000.0] * candles
+    lows = [10000.0] * candles
+    for index in range(302, candles):
+        prices[index] = 9900.0
+        highs[index] = 9910.0
+        lows[index] = 9899.0
+    timestamps = [index * 900000 for index in range(candles)]
+
+    result = btc15m_ai_backtest(
+        prices,
+        prices,
+        highs,
+        lows,
+        timestamps,
+        max_risk_per_trade_pct=1.0,
+        max_daily_loss_pct=100.0,
+        max_total_drawdown_pct=100.0,
+    )
+
+    assert result["stop_loss_close_count"] == 1
+    assert result["trades"][0]["close_reason"] == "risk_stop_1pct"
+
+
+def test_btc_backtest_halts_at_daily_loss_limit(monkeypatch):
+    monkeypatch.setattr("app.train_direction_model", lambda *args, **kwargs: {})
+    monkeypatch.setattr("app.btc15m_ai_signal", lambda *args, **kwargs: {"action": "BUY"})
+
+    from app import btc15m_ai_backtest
+
+    candles = 340
+    prices = [10000.0] * candles
+    highs = [10000.0] * candles
+    lows = [10000.0] * candles
+    for index in range(302, candles):
+        prices[index] = 9500.0
+        highs[index] = 9510.0
+        lows[index] = 9490.0
+    timestamps = [index * 900000 for index in range(candles)]
+
+    result = btc15m_ai_backtest(
+        prices,
+        prices,
+        highs,
+        lows,
+        timestamps,
+        max_risk_per_trade_pct=100.0,
+        max_daily_loss_pct=4.0,
+        max_total_drawdown_pct=100.0,
+    )
+
+    assert result["risk_halt_reason"] == "daily_loss_limit"
+    assert result["daily_loss_close_count"] == 1
+
+
+def test_btc_backtest_halts_at_total_drawdown_limit(monkeypatch):
+    monkeypatch.setattr("app.train_direction_model", lambda *args, **kwargs: {})
+    monkeypatch.setattr("app.btc15m_ai_signal", lambda *args, **kwargs: {"action": "BUY"})
+
+    from app import btc15m_ai_backtest
+
+    candles = 340
+    prices = [10000.0] * candles
+    highs = [10000.0] * candles
+    lows = [10000.0] * candles
+    for index in range(302, candles):
+        prices[index] = 7900.0
+        highs[index] = 7910.0
+        lows[index] = 7890.0
+    timestamps = [index * 900000 for index in range(candles)]
+
+    result = btc15m_ai_backtest(
+        prices,
+        prices,
+        highs,
+        lows,
+        timestamps,
+        max_risk_per_trade_pct=100.0,
+        max_daily_loss_pct=100.0,
+        max_total_drawdown_pct=20.0,
+    )
+
+    assert result["risk_halt_reason"] == "total_drawdown_limit"
+    assert result["total_drawdown_close_count"] == 1

@@ -459,6 +459,9 @@ def btc15m_ai_backtest(
     commission_rate: float = 0.0004,
     slippage_rate: float = 0.0002,
     funding_rate_per_8h: float = 0.0001,
+    max_risk_per_trade_pct: float = 1.0,
+    max_daily_loss_pct: float = 4.0,
+    max_total_drawdown_pct: float = 20.0,
 ) -> dict:
     if not (
         len(opens) == len(closes) == len(highs) == len(lows) == len(timestamps)
@@ -475,9 +478,15 @@ def btc15m_ai_backtest(
     last_funding_timestamp = None
     trades = []
     total_funding_cost = 0.0
+    risk_halt_reason = None
+    daily_start_equity = initial_equity
+    stop_loss_close_count = 0
+    daily_loss_close_count = 0
+    total_drawdown_close_count = 0
     model = None
     model_refit_interval = 96
     training_window = 300
+    daily_key = timestamps[training_window] // 86_400_000 if len(timestamps) > training_window else None
 
     def apply_funding(timestamp: int) -> None:
         nonlocal equity, last_funding_timestamp, total_funding_cost
@@ -494,6 +503,23 @@ def btc15m_ai_backtest(
             total_funding_cost += cost
             trades[-1]["funding_cost_usdt"] += cost
         last_funding_timestamp = timestamp
+
+    def close_position(execution_time: int, exit_price: float, close_reason: str) -> None:
+        nonlocal position, position_notional, equity
+        if position == 0:
+            return
+        gross_return = (exit_price - entry_price) * position / entry_price
+        equity *= 1 + gross_return
+        equity *= 1 - commission_rate
+        trades[-1].update({
+            "close_time": execution_time,
+            "exit_price": round(exit_price, 2),
+            "net_return_pct": round(100 * (equity / entry_equity - 1), 3),
+            "close_reason": close_reason,
+            "funding_cost_usdt": round(trades[-1]["funding_cost_usdt"], 4),
+        })
+        position = 0
+        position_notional = 0.0
 
     for index in range(training_window, len(closes) - 1):
         if model is None or (index - training_window) % model_refit_interval == 0:
@@ -512,21 +538,77 @@ def btc15m_ai_backtest(
         )["action"]
         raw_price = opens[index + 1]
         execution_time = timestamps[index + 1]
+        apply_funding(execution_time)
+
+        new_daily_key = execution_time // 86_400_000
+        if new_daily_key != daily_key:
+            daily_key = new_daily_key
+            daily_start_equity = equity
+
+        if position != 0:
+            stop_price = (
+                entry_price * (1 - max_risk_per_trade_pct / 100)
+                if position == 1
+                else entry_price * (1 + max_risk_per_trade_pct / 100)
+            )
+            stop_triggered = (
+                lows[index + 1] <= stop_price
+                if position == 1
+                else highs[index + 1] >= stop_price
+            )
+            if stop_triggered:
+                execution_stop = (
+                    stop_price * (1 - slippage_rate)
+                    if position == 1
+                    else stop_price * (1 + slippage_rate)
+                )
+                close_position(execution_time, execution_stop, "risk_stop_1pct")
+                stop_loss_close_count += 1
+
+        mark_price = closes[index + 1] * (1 - slippage_rate * position)
+        marked_equity = equity
+        if position != 0:
+            marked_equity *= 1 + (mark_price - entry_price) * position / entry_price
+        peak_equity = max(peak_equity, marked_equity)
+        if peak_equity > 0:
+            current_drawdown_pct = 100 * (peak_equity - marked_equity) / peak_equity
+            max_drawdown_pct = max(max_drawdown_pct, current_drawdown_pct)
+        else:
+            current_drawdown_pct = 0.0
+
+        daily_loss_pct = (
+            100 * (daily_start_equity - marked_equity) / daily_start_equity
+            if daily_start_equity > 0
+            else 0.0
+        )
+        if daily_loss_pct >= max_daily_loss_pct:
+            if position != 0:
+                close_position(
+                    execution_time,
+                    mark_price,
+                    "daily_loss_limit",
+                )
+                daily_loss_close_count += 1
+            risk_halt_reason = "daily_loss_limit"
+        elif current_drawdown_pct >= max_total_drawdown_pct:
+            if position != 0:
+                close_position(
+                    execution_time,
+                    mark_price,
+                    "total_drawdown_limit",
+                )
+                total_drawdown_close_count += 1
+            risk_halt_reason = "total_drawdown_limit"
+
+        if risk_halt_reason is not None:
+            break
+
         target_position = 1 if signal == "BUY" else -1 if signal == "SELL" else position
 
         if target_position != position and target_position != 0:
             if position != 0:
-                apply_funding(execution_time)
                 exit_price = raw_price * (1 - slippage_rate * position)
-                gross_return = (exit_price - entry_price) * position / entry_price
-                equity *= 1 + gross_return
-                equity *= 1 - commission_rate
-                trades[-1].update({
-                    "close_time": execution_time,
-                    "exit_price": round(exit_price, 2),
-                    "net_return_pct": round(100 * (equity / entry_equity - 1), 3),
-                    "funding_cost_usdt": round(trades[-1]["funding_cost_usdt"], 4),
-                })
+                close_position(execution_time, exit_price, "signal_change")
             position = target_position
             entry_equity = equity
             position_notional = equity
@@ -542,30 +624,11 @@ def btc15m_ai_backtest(
         elif position != 0:
             apply_funding(execution_time)
 
-        mark_price = closes[index + 1] * (1 - slippage_rate * position)
-        marked_equity = equity
-        if position != 0:
-            marked_equity *= 1 + (mark_price - entry_price) * position / entry_price
-        peak_equity = max(peak_equity, marked_equity)
-        if peak_equity > 0:
-            max_drawdown_pct = max(
-                max_drawdown_pct,
-                100 * (peak_equity - marked_equity) / peak_equity,
-            )
-
     final_price = closes[-1]
     if position != 0:
         apply_funding(timestamps[-1])
         exit_price = final_price * (1 - slippage_rate * position)
-        gross_return = (exit_price - entry_price) * position / entry_price
-        equity *= 1 + gross_return
-        equity *= 1 - commission_rate
-        trades[-1].update({
-            "close_time": timestamps[-1],
-            "exit_price": round(exit_price, 2),
-            "net_return_pct": round(100 * (equity / entry_equity - 1), 3),
-            "funding_cost_usdt": round(trades[-1]["funding_cost_usdt"], 4),
-        })
+        close_position(timestamps[-1], exit_price, "end_of_backtest")
 
     winning_trades = sum(
         1 for trade in trades
@@ -587,6 +650,14 @@ def btc15m_ai_backtest(
         "funding_model": "conservative cost charged to either side; not historical funding",
         "estimated_funding_cost_usdt": round(total_funding_cost, 4),
         "position_sizing": "100% of simulated equity, unleveraged",
+        "risk_limits_applied": True,
+        "max_risk_per_trade_pct": max_risk_per_trade_pct,
+        "max_daily_loss_pct": max_daily_loss_pct,
+        "max_total_drawdown_pct": max_total_drawdown_pct,
+        "risk_halt_reason": risk_halt_reason,
+        "stop_loss_close_count": stop_loss_close_count,
+        "daily_loss_close_count": daily_loss_close_count,
+        "total_drawdown_close_count": total_drawdown_close_count,
         "training_window_candles": training_window,
         "model_refit_interval_candles": model_refit_interval,
         "entry_timing": "next_15m_candle_open",
