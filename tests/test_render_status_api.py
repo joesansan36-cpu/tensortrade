@@ -208,6 +208,52 @@ def test_btc_backtest_closes_long_on_one_percent_stop(monkeypatch):
 
     assert result["stop_loss_close_count"] == 1
     assert result["trades"][0]["close_reason"] == "risk_stop_1pct"
+    assert result["trade_count"] == 1
+    assert result["same_direction_reentries_blocked"] > 0
+
+
+def test_btc_ai_signal_uses_h1_values_in_technical_filter(monkeypatch):
+    observed = {}
+
+    def fake_paper_signal(closes, highs, lows, h1_values):
+        observed["h1_values"] = h1_values
+        return {
+            "action": "HOLD",
+            "ema_fast": 100.0,
+            "ema_slow": 99.0,
+            "rsi_14": 60.0,
+            "adx_28": 20.0,
+            "atr_14": 1.0,
+            "filters": {
+                "adx_12_to_32": True,
+                "h1_filter_applied": True,
+                "h1_ma_slope_confirmed": False,
+            },
+        }
+
+    monkeypatch.setattr("app.paper_signal", fake_paper_signal)
+
+    from app import btc15m_ai_signal
+
+    h1_values = [100.0 + index for index in range(220)]
+    result = btc15m_ai_signal(
+        [100.0 + index for index in range(30)],
+        [101.0 + index for index in range(30)],
+        [99.0 + index for index in range(30)],
+        model={
+            "weights": [0.0] * 5,
+            "means": [0.0] * 5,
+            "stds": [1.0] * 5,
+            "bias": 10.0,
+            "training_samples": 100,
+        },
+        h1_values=h1_values,
+    )
+
+    assert observed["h1_values"] == h1_values
+    assert result["model_action"] == "BUY"
+    assert result["technical_action"] == "HOLD"
+    assert result["action"] == "HOLD"
 
 
 def test_btc_backtest_halts_at_daily_loss_limit(monkeypatch):

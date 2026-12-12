@@ -131,12 +131,14 @@ def paper_signal(
     h1_confirmed = None
     h1_sma = None
     h1_slope_pct = None
+    h1_filter_applied = False
     if h1_values is not None and len(h1_values) >= 210:
         h1_sma_values = sma(h1_values, 188)
         h1_sma = h1_sma_values[-1]
         h1_slope = h1_sma_values[-1] - h1_sma_values[-23]
         h1_slope_pct = 100 * h1_slope / h1_sma_values[-23]
         h1_confirmed = h1_values[-1] > h1_sma
+        h1_filter_applied = True
 
     trend_confirmed = True
     if h1_confirmed is not None:
@@ -168,6 +170,7 @@ def paper_signal(
         "h1_slope_pct": round(h1_slope_pct, 4) if h1_slope_pct is not None else None,
         "filters": {
             "adx_12_to_32": adx_confirmed,
+            "h1_filter_applied": h1_filter_applied,
             "h1_ma_slope_confirmed": trend_confirmed,
         },
         "risk_limits": {
@@ -403,8 +406,9 @@ def btc15m_ai_signal(
     highs: list[float],
     lows: list[float],
     model: dict | None = None,
+    h1_values: list[float] | None = None,
 ) -> dict:
-    technical = paper_signal(closes, highs, lows)
+    technical = paper_signal(closes, highs, lows, h1_values)
     features = ai_features(closes, highs, lows)
     if model is None:
         model = train_direction_model(closes, highs, lows)
@@ -462,6 +466,8 @@ def btc15m_ai_backtest(
     max_risk_per_trade_pct: float = 1.0,
     max_daily_loss_pct: float = 4.0,
     max_total_drawdown_pct: float = 20.0,
+    h1_closes: list[float] | None = None,
+    h1_timestamps: list[int] | None = None,
 ) -> dict:
     if not (
         len(opens) == len(closes) == len(highs) == len(lows) == len(timestamps)
@@ -483,10 +489,14 @@ def btc15m_ai_backtest(
     stop_loss_close_count = 0
     daily_loss_close_count = 0
     total_drawdown_close_count = 0
+    h1_filter_blocked_signals = 0
+    blocked_direction_after_stop = 0
+    same_direction_reentries_blocked = 0
     model = None
     model_refit_interval = 96
     training_window = 300
     daily_key = timestamps[training_window] // 86_400_000 if len(timestamps) > training_window else None
+    h1_index = 0
 
     def apply_funding(timestamp: int) -> None:
         nonlocal equity, last_funding_timestamp, total_funding_cost
@@ -522,6 +532,15 @@ def btc15m_ai_backtest(
         position_notional = 0.0
 
     for index in range(training_window, len(closes) - 1):
+        candle_close_time = timestamps[index] + 15 * 60 * 1000
+        while (
+            h1_timestamps is not None
+            and h1_index < len(h1_timestamps)
+            and h1_timestamps[h1_index] + 60 * 60 * 1000 <= candle_close_time
+        ):
+            h1_index += 1
+        h1_snapshot = h1_closes[:h1_index] if h1_closes is not None else None
+
         if model is None or (index - training_window) % model_refit_interval == 0:
             model = train_direction_model(
                 closes[max(0, index - training_window):index + 1],
@@ -530,12 +549,20 @@ def btc15m_ai_backtest(
                 epochs=50,
             )
 
-        signal = btc15m_ai_signal(
+        signal_result = btc15m_ai_signal(
             closes[max(0, index - training_window):index + 1],
             highs[max(0, index - training_window):index + 1],
             lows[max(0, index - training_window):index + 1],
             model=model,
-        )["action"]
+            h1_values=h1_snapshot,
+        )
+        signal = signal_result["action"]
+        if (
+            h1_snapshot is not None
+            and len(h1_snapshot) >= 210
+            and signal_result["technical"]["filters"]["h1_ma_slope_confirmed"] is False
+        ):
+            h1_filter_blocked_signals += 1
         raw_price = opens[index + 1]
         execution_time = timestamps[index + 1]
         apply_funding(execution_time)
@@ -557,6 +584,7 @@ def btc15m_ai_backtest(
                 else highs[index + 1] >= stop_price
             )
             if stop_triggered:
+                stopped_direction = position
                 execution_stop = (
                     stop_price * (1 - slippage_rate)
                     if position == 1
@@ -564,6 +592,7 @@ def btc15m_ai_backtest(
                 )
                 close_position(execution_time, execution_stop, "risk_stop_1pct")
                 stop_loss_close_count += 1
+                blocked_direction_after_stop = stopped_direction
 
         mark_price = closes[index + 1] * (1 - slippage_rate * position)
         marked_equity = equity
@@ -604,6 +633,11 @@ def btc15m_ai_backtest(
             break
 
         target_position = 1 if signal == "BUY" else -1 if signal == "SELL" else position
+        if target_position != blocked_direction_after_stop:
+            blocked_direction_after_stop = 0
+        elif target_position == blocked_direction_after_stop:
+            target_position = 0
+            same_direction_reentries_blocked += 1
 
         if target_position != position and target_position != 0:
             if position != 0:
@@ -658,6 +692,8 @@ def btc15m_ai_backtest(
         "stop_loss_close_count": stop_loss_close_count,
         "daily_loss_close_count": daily_loss_close_count,
         "total_drawdown_close_count": total_drawdown_close_count,
+        "h1_filter_blocked_signals": h1_filter_blocked_signals,
+        "same_direction_reentries_blocked": same_direction_reentries_blocked,
         "training_window_candles": training_window,
         "model_refit_interval_candles": model_refit_interval,
         "entry_timing": "next_15m_candle_open",
@@ -902,6 +938,8 @@ def testnet_paper_ai_signal():
         "limit": 250,
     })
     try:
+        klines_15m = klines_15m[:-1]
+        klines_1h = klines_1h[:-1]
         closes = [float(candle[4]) for candle in klines_15m]
         highs = [float(candle[2]) for candle in klines_15m]
         lows = [float(candle[3]) for candle in klines_15m]
@@ -911,13 +949,14 @@ def testnet_paper_ai_signal():
     if len(closes) < 210 or len(h1_closes) < 210:
         raise HTTPException(status_code=503, detail="Not enough historical BTCUSDT candles")
 
-    signal = btc15m_ai_signal(closes, highs, lows)
+    signal = btc15m_ai_signal(closes, highs, lows, h1_values=h1_closes)
     return {
         "environment": "paper",
         "symbol": "BTCUSDT",
         "interval": "15m",
         "price": closes[-1],
-        "h1_confirmation": h1_closes[-1] > sma(h1_closes, 188)[-1],
+        "h1_filter_applied": signal["technical"]["filters"]["h1_filter_applied"],
+        "h1_confirmation": signal["technical"]["filters"]["h1_ma_slope_confirmed"],
         **signal,
     }
 
@@ -927,17 +966,21 @@ def testnet_paper_ai_backtest():
     requested_history_days = 90
     candles_requested = requested_history_days * 24 * 4
     klines_15m = fetch_testnet_klines("BTCUSDT", "15m", candles_requested)
+    klines_1h = fetch_testnet_klines("BTCUSDT", "1h", requested_history_days * 24)
     try:
         klines_15m = klines_15m[:-1]
+        klines_1h = klines_1h[:-1]
         opens = [float(candle[1]) for candle in klines_15m]
         highs = [float(candle[2]) for candle in klines_15m]
         lows = [float(candle[3]) for candle in klines_15m]
         closes = [float(candle[4]) for candle in klines_15m]
         timestamps = [int(candle[0]) for candle in klines_15m]
+        h1_closes = [float(candle[4]) for candle in klines_1h]
+        h1_timestamps = [int(candle[0]) for candle in klines_1h]
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=502, detail="Invalid BTCUSDT backtest data") from exc
 
-    if len(closes) < 302:
+    if len(closes) < 302 or len(h1_closes) < 210:
         raise HTTPException(status_code=503, detail="Not enough historical BTCUSDT candles")
 
     return {
@@ -946,7 +989,16 @@ def testnet_paper_ai_backtest():
         "interval": "15m",
         "requested_history_days": requested_history_days,
         "history_days": round((timestamps[-1] - timestamps[0]) / 86_400_000, 2),
-        **btc15m_ai_backtest(opens, closes, highs, lows, timestamps),
+        "h1_filter": "SMA 188 plus 22-bar slope; only completed 1h candles",
+        **btc15m_ai_backtest(
+            opens,
+            closes,
+            highs,
+            lows,
+            timestamps,
+            h1_closes=h1_closes,
+            h1_timestamps=h1_timestamps,
+        ),
     }
 
 
