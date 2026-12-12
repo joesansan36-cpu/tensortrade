@@ -24,6 +24,59 @@ def is_enabled(name: str) -> bool:
     return os.getenv(name, "false").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def ema(values: list[float], period: int) -> list[float]:
+    if not values:
+        return []
+    multiplier = 2 / (period + 1)
+    result = [values[0]]
+    for value in values[1:]:
+        result.append((value * multiplier) + (result[-1] * (1 - multiplier)))
+    return result
+
+
+def rsi(values: list[float], period: int = 14) -> float | None:
+    if len(values) <= period:
+        return None
+    gains = []
+    losses = []
+    for previous, current in zip(values[-(period + 1):-1], values[-period:]):
+        change = current - previous
+        gains.append(max(change, 0.0))
+        losses.append(max(-change, 0.0))
+    average_gain = sum(gains) / period
+    average_loss = sum(losses) / period
+    if average_loss == 0:
+        return 100.0
+    return 100 - (100 / (1 + (average_gain / average_loss)))
+
+
+def paper_signal(values: list[float]) -> dict:
+    if len(values) < 21:
+        raise HTTPException(status_code=503, detail="Not enough ETHUSDT candles for paper analysis")
+
+    ema_fast = ema(values, 9)
+    ema_slow = ema(values, 21)
+    current_rsi = rsi(values)
+    fast = ema_fast[-1]
+    slow = ema_slow[-1]
+
+    if current_rsi is None:
+        action = "HOLD"
+    elif fast > slow and current_rsi > 50 and current_rsi < 70:
+        action = "BUY"
+    elif fast < slow and current_rsi < 50 and current_rsi > 30:
+        action = "SELL"
+    else:
+        action = "HOLD"
+
+    return {
+        "action": action,
+        "ema_fast": round(fast, 4),
+        "ema_slow": round(slow, 4),
+        "rsi_14": round(current_rsi, 2) if current_rsi is not None else None,
+    }
+
+
 def testnet_configured() -> bool:
     return (
         os.getenv("TRADING_MODE", "").strip().lower() == "testnet"
@@ -123,6 +176,31 @@ def testnet_ping():
         raise HTTPException(status_code=403, detail="Binance access requires testnet mode")
     payload = public_testnet_get("/fapi/v1/ping")
     return {"ok": True, "environment": "binance-usdm-futures-demo"}
+
+
+@app.get("/testnet/paper/signal")
+def testnet_paper_signal():
+    klines = public_testnet_get("/fapi/v1/klines", {
+        "symbol": "ETHUSDT",
+        "interval": "15m",
+        "limit": 100,
+    })
+    try:
+        closes = [float(candle[4]) for candle in klines]
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Invalid ETHUSDT kline data") from exc
+    if not closes:
+        raise HTTPException(status_code=502, detail="Binance returned no ETHUSDT candles")
+
+    signal = paper_signal(closes)
+    return {
+        "environment": "paper",
+        "symbol": "ETHUSDT",
+        "interval": "15m",
+        "price": closes[-1],
+        "order_submission": False,
+        **signal,
+    }
 
 
 @app.get("/testnet/account")

@@ -24,3 +24,21 @@ def test_status_does_not_enable_orders(monkeypatch):
     assert response.json()["live_trading"] is False
     assert response.json()["demo_mode"] is False
     assert response.json()["orders_allowed"] is False
+
+
+def test_paper_signal_never_submits_orders(monkeypatch):
+    monkeypatch.setattr("app.public_testnet_get", lambda path, params=None: [
+        [0, 0, 0, 0, str(1000 + i)]
+        for i in range(100)
+    ])
+
+    from fastapi.testclient import TestClient
+    from app import app
+
+    response = TestClient(app).get("/testnet/paper/signal")
+
+    assert response.status_code == 200
+    assert response.json()["environment"] == "paper"
+    assert response.json()["symbol"] == "ETHUSDT"
+    assert response.json()["interval"] == "15m"
+    assert response.json()["order_submission"] is False
