@@ -457,6 +457,8 @@ def btc15m_ai_backtest(
     timestamps: list[int],
     initial_equity: float = 1000.0,
     commission_rate: float = 0.0004,
+    slippage_rate: float = 0.0002,
+    funding_rate_per_8h: float = 0.0001,
 ) -> dict:
     if not (
         len(opens) == len(closes) == len(highs) == len(lows) == len(timestamps)
@@ -468,10 +470,30 @@ def btc15m_ai_backtest(
     max_drawdown_pct = 0.0
     position = 0
     entry_price = 0.0
+    entry_equity = 0.0
+    position_notional = 0.0
+    last_funding_timestamp = None
     trades = []
+    total_funding_cost = 0.0
     model = None
-    model_refit_interval = 4
+    model_refit_interval = 96
     training_window = 300
+
+    def apply_funding(timestamp: int) -> None:
+        nonlocal equity, last_funding_timestamp, total_funding_cost
+        if position == 0 or last_funding_timestamp is None:
+            return
+        funding_interval_ms = 8 * 60 * 60 * 1000
+        funding_events = (
+            timestamp // funding_interval_ms
+            - last_funding_timestamp // funding_interval_ms
+        )
+        if funding_events > 0:
+            cost = position_notional * funding_rate_per_8h * funding_events
+            equity -= cost
+            total_funding_cost += cost
+            trades[-1]["funding_cost_usdt"] += cost
+        last_funding_timestamp = timestamp
 
     for index in range(training_window, len(closes) - 1):
         if model is None or (index - training_window) % model_refit_interval == 0:
@@ -488,32 +510,39 @@ def btc15m_ai_backtest(
             lows[max(0, index - training_window):index + 1],
             model=model,
         )["action"]
-        price = opens[index + 1]
+        raw_price = opens[index + 1]
+        execution_time = timestamps[index + 1]
         target_position = 1 if signal == "BUY" else -1 if signal == "SELL" else position
 
         if target_position != position and target_position != 0:
             if position != 0:
-                gross_return = (price - entry_price) * position / entry_price
+                apply_funding(execution_time)
+                exit_price = raw_price * (1 - slippage_rate * position)
+                gross_return = (exit_price - entry_price) * position / entry_price
                 equity *= 1 + gross_return
                 equity *= 1 - commission_rate
                 trades[-1].update({
-                    "close_time": timestamps[index + 1],
-                    "exit_price": round(price, 2),
-                    "net_return_pct": round(
-                        100 * ((1 + gross_return) * (1 - commission_rate) ** 2 - 1),
-                        3,
-                    ),
+                    "close_time": execution_time,
+                    "exit_price": round(exit_price, 2),
+                    "net_return_pct": round(100 * (equity / entry_equity - 1), 3),
+                    "funding_cost_usdt": round(trades[-1]["funding_cost_usdt"], 4),
                 })
             position = target_position
-            entry_price = price
+            entry_equity = equity
+            position_notional = equity
+            entry_price = raw_price * (1 + slippage_rate * position)
             equity *= 1 - commission_rate
+            last_funding_timestamp = execution_time
             trades.append({
-                "open_time": timestamps[index + 1],
+                "open_time": execution_time,
                 "position": "LONG" if position == 1 else "SHORT",
-                "price": round(price, 2),
+                "price": round(entry_price, 2),
+                "funding_cost_usdt": 0.0,
             })
+        elif position != 0:
+            apply_funding(execution_time)
 
-        mark_price = closes[index + 1]
+        mark_price = closes[index + 1] * (1 - slippage_rate * position)
         marked_equity = equity
         if position != 0:
             marked_equity *= 1 + (mark_price - entry_price) * position / entry_price
@@ -526,16 +555,16 @@ def btc15m_ai_backtest(
 
     final_price = closes[-1]
     if position != 0:
-        gross_return = (final_price - entry_price) * position / entry_price
+        apply_funding(timestamps[-1])
+        exit_price = final_price * (1 - slippage_rate * position)
+        gross_return = (exit_price - entry_price) * position / entry_price
         equity *= 1 + gross_return
         equity *= 1 - commission_rate
         trades[-1].update({
             "close_time": timestamps[-1],
-            "exit_price": round(final_price, 2),
-            "net_return_pct": round(
-                100 * ((1 + gross_return) * (1 - commission_rate) ** 2 - 1),
-                3,
-            ),
+            "exit_price": round(exit_price, 2),
+            "net_return_pct": round(100 * (equity / entry_equity - 1), 3),
+            "funding_cost_usdt": round(trades[-1]["funding_cost_usdt"], 4),
         })
 
     winning_trades = sum(
@@ -553,6 +582,10 @@ def btc15m_ai_backtest(
         "win_rate_pct": round(100 * winning_trades / len(trades), 2) if trades else 0.0,
         "position_at_end": "FLAT",
         "commission_rate_per_side": commission_rate,
+        "slippage_rate_per_side": slippage_rate,
+        "assumed_funding_rate_per_8h": funding_rate_per_8h,
+        "funding_model": "conservative cost charged to either side; not historical funding",
+        "estimated_funding_cost_usdt": round(total_funding_cost, 4),
         "position_sizing": "100% of simulated equity, unleveraged",
         "training_window_candles": training_window,
         "model_refit_interval_candles": model_refit_interval,
@@ -622,6 +655,49 @@ def public_testnet_get(path: str, params: dict | None = None) -> dict:
     if response.status_code >= 400:
         raise HTTPException(status_code=502, detail={"binance_status": response.status_code, "binance_error": payload})
     return payload
+
+
+def fetch_testnet_klines(
+    symbol: str,
+    interval: str,
+    candle_count: int,
+    page_size: int = 1500,
+) -> list:
+    if candle_count <= 0 or page_size <= 0 or page_size > 1500:
+        raise ValueError("Invalid Binance kline pagination limits")
+
+    candles_by_open_time = {}
+    end_time = None
+    oldest_seen = None
+    while len(candles_by_open_time) < candle_count:
+        limit = min(page_size, candle_count - len(candles_by_open_time))
+        params = {"symbol": symbol, "interval": interval, "limit": limit}
+        if end_time is not None:
+            params["endTime"] = end_time
+        page = public_testnet_get("/fapi/v1/klines", params)
+        if not isinstance(page, list):
+            raise HTTPException(status_code=502, detail="Binance returned invalid kline data")
+        if not page:
+            break
+
+        try:
+            page = sorted(page, key=lambda candle: int(candle[0]))
+            oldest = int(page[0][0])
+        except (IndexError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail="Binance returned invalid kline data") from exc
+        if oldest_seen is not None and oldest >= oldest_seen:
+            break
+        for candle in page:
+            candles_by_open_time[int(candle[0])] = candle
+        oldest_seen = oldest
+        if len(page) < limit:
+            break
+        end_time = oldest - 1
+
+    return [
+        candles_by_open_time[timestamp]
+        for timestamp in sorted(candles_by_open_time)[-candle_count:]
+    ]
 
 
 @app.get("/health")
@@ -777,11 +853,9 @@ def testnet_paper_ai_signal():
 
 @app.get("/testnet/paper/ai/backtest")
 def testnet_paper_ai_backtest():
-    klines_15m = public_testnet_get("/fapi/v1/klines", {
-        "symbol": "BTCUSDT",
-        "interval": "15m",
-        "limit": 1500,
-    })
+    requested_history_days = 90
+    candles_requested = requested_history_days * 24 * 4
+    klines_15m = fetch_testnet_klines("BTCUSDT", "15m", candles_requested)
     try:
         klines_15m = klines_15m[:-1]
         opens = [float(candle[1]) for candle in klines_15m]
@@ -799,6 +873,8 @@ def testnet_paper_ai_backtest():
         "environment": "paper_backtest",
         "symbol": "BTCUSDT",
         "interval": "15m",
+        "requested_history_days": requested_history_days,
+        "history_days": round((timestamps[-1] - timestamps[0]) / 86_400_000, 2),
         **btc15m_ai_backtest(opens, closes, highs, lows, timestamps),
     }
 

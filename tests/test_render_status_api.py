@@ -126,3 +126,54 @@ def test_btc_ai_backtest_never_submits_orders(monkeypatch):
     assert response.json()["order_submission"] is False
     assert response.json()["entry_timing"] == "next_15m_candle_open"
     assert response.json()["position_at_end"] == "FLAT"
+    assert response.json()["commission_rate_per_side"] == 0.0004
+    assert response.json()["slippage_rate_per_side"] == 0.0002
+    assert response.json()["funding_model"].startswith("conservative cost")
+
+
+def test_fetch_testnet_klines_paginates_backwards(monkeypatch):
+    newer = [
+        [3, "3", "3", "3", "3"],
+        [4, "4", "4", "4", "4"],
+    ]
+    older = [
+        [1, "1", "1", "1", "1"],
+        [2, "2", "2", "2", "2"],
+    ]
+    calls = []
+
+    def fake_get(path, params=None):
+        calls.append(params)
+        return newer if "endTime" not in params else older
+
+    monkeypatch.setattr("app.public_testnet_get", fake_get)
+
+    from app import fetch_testnet_klines
+
+    result = fetch_testnet_klines("BTCUSDT", "15m", 4, page_size=2)
+
+    assert [candle[0] for candle in result] == [1, 2, 3, 4]
+    assert len(calls) == 2
+    assert calls[1]["endTime"] == 2
+
+
+def test_btc_backtest_applies_estimated_trading_costs(monkeypatch):
+    monkeypatch.setattr("app.train_direction_model", lambda *args, **kwargs: {})
+    monkeypatch.setattr("app.btc15m_ai_signal", lambda *args, **kwargs: {"action": "BUY"})
+
+    from app import btc15m_ai_backtest
+
+    candles = 340
+    prices = [10000.0] * candles
+    timestamps = [index * 900000 for index in range(candles)]
+    result = btc15m_ai_backtest(
+        prices,
+        prices,
+        prices,
+        prices,
+        timestamps,
+    )
+
+    assert result["final_equity_usdt"] < result["initial_equity_usdt"]
+    assert result["estimated_funding_cost_usdt"] > 0
+    assert result["trades"][0]["net_return_pct"] < 0
